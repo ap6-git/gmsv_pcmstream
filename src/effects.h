@@ -16,9 +16,37 @@ const float pi = 3.14159265f;
 const int ringSize = voice::sampleRate;
 const int pitchWindow = 960;
 
+// Second order Butterworth, 12 dB per octave
+struct Filter {
+    float b0 = 1, b1 = 0, b2 = 0, a1 = 0, a2 = 0;
+    float x1 = 0, x2 = 0, y1 = 0, y2 = 0;
+
+    void tune(float cutoff, bool high) {
+        float angle = 2 * pi * std::max(10.0f, std::min(cutoff, 11000.0f)) / voice::sampleRate;
+        float cosine = std::cos(angle);
+        float alpha = std::sin(angle) * 0.70710678f;
+        float a0 = 1 + alpha;
+
+        b1 = (high ? -(1 + cosine) : 1 - cosine) / a0;
+        b0 = b2 = std::fabs(b1) / 2;
+        a1 = -2 * cosine / a0;
+        a2 = (1 - alpha) / a0;
+    }
+
+    float apply(float sample) {
+        float result = b0 * sample + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2;
+        x2 = x1;
+        x1 = sample;
+        y2 = y1;
+        y1 = result;
+        return result;
+    }
+};
+
 struct Chain {
     float values[Count] = {};
-    float robotPhase = 0, lowState = 0, highState = 0, pitchPhase = 0;
+    float robotPhase = 0, pitchPhase = 0;
+    Filter low, high;
     int held = 0, holdCount = 0, pitchHead = 0, echoHead = 0;
     std::vector<float> pitchRing, echoRing;
 
@@ -59,6 +87,9 @@ struct Chain {
     }
 
     void process(std::vector<int16_t> &pcm) {
+        if (values[Lowpass] > 0) low.tune(values[Lowpass], false);
+        if (values[Highpass] > 0) high.tune(values[Highpass], true);
+
         for (int16_t &out : pcm) {
             float sample = out;
 
@@ -80,15 +111,8 @@ struct Chain {
                 robotPhase = std::fmod(robotPhase + 2 * pi * values[Robot] / voice::sampleRate, 2 * pi);
             }
 
-            if (values[Lowpass] > 0) {
-                lowState += (1 - std::exp(-2 * pi * values[Lowpass] / voice::sampleRate)) * (sample - lowState);
-                sample = lowState;
-            }
-
-            if (values[Highpass] > 0) {
-                highState += (1 - std::exp(-2 * pi * values[Highpass] / voice::sampleRate)) * (sample - highState);
-                sample -= highState;
-            }
+            if (values[Lowpass] > 0) sample = low.apply(sample);
+            if (values[Highpass] > 0) sample = high.apply(sample);
 
             if (values[Echo] > 0) {
                 if (echoRing.empty()) echoRing.assign(ringSize, 0);

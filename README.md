@@ -13,12 +13,14 @@ The console prints `[pcmstream] voice hook installed` once the first human playe
 
 ## Hook
 
-`PCMStream(ply, pcm, sampleRate)` runs for each voice packet, before effects.
+`PCMStream(ply, pcm, sampleRate)` runs for each decoded voice packet after the configured effects have been applied to a separate PCM copy.
 
-- `pcm`: signed 16-bit little-endian mono, 24000 Hz
-- return `false` to block the packet
-- return a string in the same format to replace the audio
-- return nothing to leave it alone
+- `pcm`: signed 16-bit little-endian mono, 24000 Hz, with effects applied
+- return `false` to block the original voice packet
+- return a string in the same format to provide replacement PCM when voice effects are explicitly enabled
+- return nothing to leave the original voice packet alone
+
+Effects are sent to `PCMStream` only by default. Normal in-game voice is not modified unless you call `pcmstream.SetVoiceEffects(ply, true)`. Call `pcmstream.SetVoiceEffects(ply, false)` to restore the default behavior.
 
 ## Effects
 
@@ -33,6 +35,8 @@ The console prints `[pcmstream] voice hook installed` once the first human playe
 | lowpass / highpass | cutoff in Hz |
 | echo | delay in seconds, under 1 |
 | gain | volume multiplier |
+
+`pcmstream.SetVoiceEffects(ply, enabled)` opts that player into applying effects to normal in-game voice as well. It is disabled by default.
 
 `pcmstream.ClearEffects(ply)` removes them all. `pcmstream.IsHooked()` tells you if the voice hook is active.
 

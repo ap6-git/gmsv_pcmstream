@@ -9,6 +9,8 @@ local presets = {
 }
 
 hook.Add("PCMStream", "PCMStream.Example", function(ply, pcm, sampleRate)
+    -- This PCM already has the player's configured effects applied.
+    -- Forward it to your own audio transport here.
 end)
 
 hook.Add("PlayerSay", "PCMStream.Example", function(ply, text)

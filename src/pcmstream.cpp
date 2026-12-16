@@ -16,6 +16,8 @@ const int typeNumber = 3;
 const int typeString = 4;
 const int typeTable = 5;
 const int typeUserdata = 7;
+// GMod numbers its own userdata types (Entity, Vector, ...) from 9 up
+const int typeCustom = 9;
 const int maxPlayers = 128;
 
 // Vtable indices from the Source SDK 2013 interfaces GMod uses
@@ -67,6 +69,7 @@ struct VoiceMessage {
 
 struct Player {
     int userID = -1;
+    bool effectsToVoice = false;
     voice::Codec codec;
     effects::Chain chain;
 };
@@ -80,6 +83,23 @@ void **hookedSlot = nullptr;
 ProcessVoiceFn original = nullptr;
 bool warned = false;
 Player players[maxPlayers + 1];
+
+// Goes through tier0 so it works even when the Lua functions could not be loaded
+void report(const char *text, const char *detail = "") {
+    platform::Module tier0 = platform::find(
+#ifdef _WIN32
+        "tier0"
+#else
+        "libtier0"
+#endif
+    );
+
+    void (*message)(const char *, ...) = nullptr;
+    if (tier0.handle) message = reinterpret_cast<void (*)(const char *, ...)>(platform::symbol(tier0, "Msg"));
+
+    if (message) message("[pcmstream] %s%s\n", text, detail);
+    else std::printf("[pcmstream] %s%s\n", text, detail);
+}
 
 template <typename Fn>
 Fn virtualFunction(void *object, int index) {
@@ -127,6 +147,7 @@ Player &playerAt(int index, int userID) {
     Player &player = players[index];
     if (player.userID != userID) {
         player.userID = userID;
+        player.effectsToVoice = false;
         player.codec.release();
         player.chain.reset();
     }
@@ -148,8 +169,9 @@ bool runHook(lua_State *L, int entity, std::vector<int16_t> &pcm, bool &modified
     if (lua_type(L, -1) == typeString) {
         size_t size = 0;
         const char *data = lua_tolstring(L, -1, &size);
-        pcm.resize(std::min<size_t>(size / 2, voice::maxSamples));
-        if (!pcm.empty()) std::memcpy(pcm.data(), data, pcm.size() * 2);
+        size_t samples = std::min<size_t>(size / 2, voice::maxSamples);
+        pcm.resize(samples);
+        if (samples) std::memcpy(pcm.data(), data, samples * 2);
         modified = true;
         return true;
     }
@@ -197,24 +219,40 @@ bool HOOKCALL hookProcessVoice(HOOK_SELF, VoiceMessage *message) {
     std::vector<int16_t> pcm;
     bool ended = false;
     bool decoded = userID >= 0 && playerAt(index, userID).codec.decode(packet.data(), length, pcm, ended);
-    bool modified = false;
-    bool allow = !decoded || runHook(L, top + 1, pcm, modified);
     lua_settop(L, top);
 
-    if (!allow) return true;
     if (!decoded) return original(self, message);
 
-    // The hook may have changed or cleared this player's effects
     Player &slot = players[index];
+
+    // Effects are applied to a separate PCM copy for the Lua PCMStream hook.
+    // Normal in-game voice remains untouched unless explicitly opted in.
+    std::vector<int16_t> effectedPCM = pcm;
+    bool modified = false;
+
     if (slot.chain.active()) {
-        slot.chain.process(pcm);
+        slot.chain.process(effectedPCM);
         modified = true;
     }
 
-    if (!modified) {
+    lua_getfield(L, globalsIndex, "Entity");
+    lua_pushnumber(L, index);
+    if (!call(L, 1, 1)) {
+        lua_settop(L, top);
+        return original(self, message);
+    }
+
+    int entity = lua_gettop(L);
+    bool allow = runHook(L, entity, effectedPCM, modified);
+    lua_settop(L, top);
+
+    if (!allow) return true;
+    if (!slot.effectsToVoice || !modified) {
         slot.codec.pending.clear();
         return original(self, message);
     }
+
+    pcm.swap(effectedPCM);
 
     alignas(4) uint8_t output[voice::maxPacket + 4] = {};
     int size = slot.codec.encode(packet.data(), pcm, ended, output);
@@ -282,7 +320,7 @@ int install(lua_State *L) {
 // Reads the player argument and returns its state, or null
 Player *argumentPlayer(lua_State *L) {
     int type = lua_type(L, 1);
-    if (type != typeTable && type != typeUserdata) return nullptr;
+    if (type != typeTable && type != typeUserdata && type < typeCustom) return nullptr;
 
     int index = callMethod(L, 1, "EntIndex");
     int userID = callMethod(L, 1, "UserID");
@@ -304,7 +342,11 @@ int setEffect(lua_State *L) {
         if (std::strcmp(name, effects::names[i]) != 0) continue;
 
         Player *player = argumentPlayer(L);
-        if (!player) break;
+        if (!player) {
+            report("SetEffect: the first argument is not a valid player");
+            lua_pushboolean(L, 0);
+            return 1;
+        }
 
         if (i == effects::Pitch && value > 0) value = std::max(0.5f, std::min(2.0f, value));
         player->chain.values[i] = value;
@@ -312,7 +354,26 @@ int setEffect(lua_State *L) {
         return 1;
     }
 
+    report("SetEffect: unknown effect ", name);
     lua_pushboolean(L, 0);
+    return 1;
+}
+
+int setVoiceEffects(lua_State *L) {
+    if (lua_gettop(L) < 2) {
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    Player *player = argumentPlayer(L);
+    if (!player) {
+        report("SetVoiceEffects: the first argument is not a valid player");
+        lua_pushboolean(L, 0);
+        return 1;
+    }
+
+    player->effectsToVoice = lua_toboolean(L, 2) != 0;
+    lua_pushboolean(L, 1);
     return 1;
 }
 
@@ -331,12 +392,16 @@ int isHooked(lua_State *L) {
 template <typename T>
 bool load(const platform::Module &library, T &target, const char *name) {
     target = reinterpret_cast<T>(platform::symbol(library, name));
+    if (!target) report("missing export: ", name);
     return target != nullptr;
 }
 
 bool loadLua() {
     platform::Module lua = platform::find("lua_shared");
-    if (!lua.handle) return false;
+    if (!lua.handle) {
+        report("lua_shared not found");
+        return false;
+    }
 
     return load(lua, lua_getfield, "lua_getfield") && load(lua, lua_setfield, "lua_setfield")
         && load(lua, lua_createtable, "lua_createtable") && load(lua, lua_pushlstring, "lua_pushlstring")
@@ -371,12 +436,13 @@ EXPORT int gmod13_open(lua_State *L) {
     engineServer = createInterface ? createInterface("VEngineServer021", nullptr) : nullptr;
 
     if (!engineServer) {
-        print(L, "[pcmstream] could not get the engine interface");
+        report(engine.handle ? "could not get VEngineServer021" : "engine module not found");
         return 0;
     }
 
-    lua_createtable(L, 0, 3);
+    lua_createtable(L, 0, 4);
     addFunction(L, "SetEffect", setEffect);
+    addFunction(L, "SetVoiceEffects", setVoiceEffects);
     addFunction(L, "ClearEffects", clearEffects);
     addFunction(L, "IsHooked", isHooked);
     lua_setfield(L, globalsIndex, "pcmstream");
@@ -391,6 +457,7 @@ EXPORT int gmod13_open(lua_State *L) {
     call(L, 4, 0);
     lua_settop(L, top);
 
+    report("loaded, waiting for a player to join");
     return 0;
 }
 
